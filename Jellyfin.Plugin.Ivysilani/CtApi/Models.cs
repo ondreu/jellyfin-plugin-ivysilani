@@ -55,7 +55,38 @@ public sealed record CtStreamResolveResult(
     string HlsUrl,
     string? PreviewImageUrl,
     CtPlayability? Playability,
-    IReadOnlyList<CtSubtitle> Subtitles);
+    IReadOnlyList<CtSubtitle> Subtitles,
+    CtStreamFormat? Format);
+
+/// <summary>
+/// Technical parameters of the served HLS stream, derived from the stream-data response's
+/// <c>availableQualities</c> (codec, top quality label -> resolution, fps) and the master
+/// playlist's <c>BANDWIDTH</c>. Jellyfin needs these on <c>MediaStream</c>: without Width/Height
+/// the VideoToolbox (Apple HW) filter chain throws "Nullable object must have a value"
+/// (HTTP 500), and unknown bitrate/profile values fail required DirectPlay conditions, so
+/// playback falls back to a pointless transcode.
+/// </summary>
+public sealed record CtStreamFormat(
+    string VideoCodec,
+    int? Width,
+    int? Height,
+    float? FrameRate,
+    int? VideoBitRate,
+    string? VideoProfile,
+    double? VideoLevel,
+    int? VideoBitDepth,
+    string AudioCodec,
+    int? AudioChannels,
+    int? AudioSampleRate,
+    int? AudioBitRate)
+{
+    /// <summary>
+    /// Gets the muxed bitrate of the stream (video + audio), if known.
+    /// </summary>
+    public int? TotalBitRate => VideoBitRate.HasValue && AudioBitRate.HasValue
+        ? VideoBitRate + AudioBitRate
+        : VideoBitRate;
+}
 
 /// <summary>
 /// A top-level iVysílání catalog category/genre (e.g. "Seriály", "Filmy"), as linked from the

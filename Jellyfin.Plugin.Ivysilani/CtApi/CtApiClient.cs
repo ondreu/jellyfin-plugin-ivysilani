@@ -75,6 +75,13 @@ public sealed class CtApiClient : IDisposable
 
     private static readonly Regex ImageWidthRegex = new("\"width\":(\\d+)", RegexOptions.Compiled);
 
+    // "1080p", "720p", "576p", "404p", "288p", "144p1" - the quality labels of ČT's stream ladder.
+    private static readonly Regex QualityLabelRegex = new(@"^(\d+)p\d*$", RegexOptions.Compiled);
+
+    private static readonly Regex BandwidthRegex = new(@"BANDWIDTH=(\d+)", RegexOptions.Compiled);
+
+    private static readonly Regex ResolutionRegex = new(@"RESOLUTION=(\d+)x(\d+)", RegexOptions.Compiled);
+
     private static readonly Regex SeasonArabicRegex = new(@"^\s*(\d+)\.?", RegexOptions.Compiled);
 
     // Longest-prefix-first so "III" is tried before "II"/"I" match as a false-positive prefix.
@@ -469,6 +476,7 @@ public sealed class CtApiClient : IDisposable
             var result = ParseStreamResolve(json, contentId);
             if (result is not null)
             {
+                result = await EnrichWithMasterPlaylistAsync(result, cancellationToken).ConfigureAwait(false);
                 _streamCache[contentId] = new CacheEntry<CtStreamResolveResult>(result, DateTime.UtcNow.Add(StreamCacheTtl));
             }
 
@@ -1034,7 +1042,201 @@ public sealed class CtApiClient : IDisposable
             hlsUrl,
             GetString(root, "previewImageUrl"),
             playability,
-            subtitles);
+            subtitles,
+            BuildStreamFormat(stream0));
+
+    }
+
+    /// <summary>
+    /// Derives the technical stream parameters from the stream-data response's
+    /// <c>availableQualities</c> ladder (top quality -> resolution, codec, fps). The bitrate is
+    /// filled in later from the master playlist (see <see cref="EnrichWithMasterPlaylistAsync"/>),
+    /// because ČT's stream-data API does not report it.
+    /// </summary>
+    private static CtStreamFormat? BuildStreamFormat(JsonElement stream)
+    {
+        if (!stream.TryGetProperty("availableQualities", out var qualities) || qualities.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var bestWeight = int.MinValue;
+        var bestHeight = 0;
+        string? codec = null;
+        float? frameRate = null;
+
+        foreach (var quality in qualities.EnumerateArray())
+        {
+            var label = GetString(quality, "quality");
+            if (label is null)
+            {
+                continue;
+            }
+
+            var match = QualityLabelRegex.Match(label);
+            if (!match.Success)
+            {
+                // "ad" = audio description; not a video rendition.
+                continue;
+            }
+
+            var weight = quality.TryGetProperty("weight", out var weightEl) && weightEl.ValueKind == JsonValueKind.Number
+                ? weightEl.GetInt32()
+                : 0;
+            if (weight < bestWeight)
+            {
+                continue;
+            }
+
+            bestWeight = weight;
+            bestHeight = int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+            codec = GetString(quality, "codec");
+            if (quality.TryGetProperty("fps", out var fpsEl) && fpsEl.ValueKind == JsonValueKind.Number)
+            {
+                frameRate = (float)fpsEl.GetDouble();
+            }
+        }
+
+        if (bestHeight <= 0)
+        {
+            return null;
+        }
+
+        var videoCodec = string.IsNullOrEmpty(codec) ? "h264" : codec.ToLowerInvariant();
+        var isHevc = videoCodec.Contains("hevc", StringComparison.Ordinal) || videoCodec.Contains("265", StringComparison.Ordinal);
+
+        return new CtStreamFormat(
+            videoCodec,
+            WidthForHeight(bestHeight),
+            bestHeight,
+            frameRate,
+            null,
+            "Main",
+            LevelFor(bestHeight, frameRate, isHevc),
+            isHevc ? 10 : 8,
+            "aac",
+            2,
+            48000,
+            128000);
+    }
+
+    /// <summary>
+    /// Maps a ČT quality label height to its width. ČT streams are 16:9 with these exact sizes
+    /// (verified with ffprobe against the live ladder: 1080p=1920x1080, 720p=1280x720,
+    /// 576p=1024x576, 404p=720x404).
+    /// </summary>
+    private static int WidthForHeight(int height) => height switch
+    {
+        >= 2160 => 3840,
+        >= 1080 => 1920,
+        >= 720 => 1280,
+        >= 576 => 1024,
+        >= 404 => 720,
+        >= 288 => 512,
+        _ => 256
+    };
+
+    /// <summary>
+    /// Best-effort H.264 level (ffprobe scale, i.e. 40 = level 4.0) for the resolution/fps pair.
+    /// Only h264 needs it for DirectPlay conditions; HEVC levels live on a different scale.
+    /// </summary>
+    private static double? LevelFor(int height, float? frameRate, bool isHevc)
+    {
+        if (isHevc)
+        {
+            return null;
+        }
+
+        var fps = frameRate ?? 25;
+        if (height <= 576)
+        {
+            return 30;
+        }
+
+        if (height <= 720)
+        {
+            return 31;
+        }
+
+        if (height <= 1080)
+        {
+            return fps > 30 ? 42 : 40;
+        }
+
+        return 51;
+    }
+
+    /// <summary>
+    /// Reads the master playlist to fill in what the stream-data API does not expose: the muxed
+    /// bitrate (max <c>BANDWIDTH</c>) and, when the packager does publish it, the exact
+    /// <c>RESOLUTION</c> of the highest variant. Failure is non-fatal - the resolve result simply
+    /// keeps its estimate.
+    /// </summary>
+    private async Task<CtStreamResolveResult> EnrichWithMasterPlaylistAsync(
+        CtStreamResolveResult result,
+        CancellationToken cancellationToken)
+    {
+        if (result.Format is null)
+        {
+            return result;
+        }
+
+        try
+        {
+            var master = await FetchStringAsync(result.HlsUrl, cancellationToken).ConfigureAwait(false);
+            var maxBandwidth = 0;
+            int? bestWidth = null;
+            int? bestHeight = null;
+
+            foreach (var line in master.Split('\n'))
+            {
+                if (!line.Contains("BANDWIDTH=", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var bandwidthMatch = BandwidthRegex.Match(line);
+                if (!bandwidthMatch.Success
+                    || !int.TryParse(bandwidthMatch.Groups[1].Value, CultureInfo.InvariantCulture, out var bandwidth)
+                    || bandwidth <= maxBandwidth)
+                {
+                    continue;
+                }
+
+                maxBandwidth = bandwidth;
+                var resolutionMatch = ResolutionRegex.Match(line);
+                if (resolutionMatch.Success)
+                {
+                    bestWidth = int.Parse(resolutionMatch.Groups[1].Value, CultureInfo.InvariantCulture);
+                    bestHeight = int.Parse(resolutionMatch.Groups[2].Value, CultureInfo.InvariantCulture);
+                }
+            }
+
+            if (maxBandwidth <= 0 && !bestWidth.HasValue)
+            {
+                return result;
+            }
+
+            var format = result.Format;
+            var videoBitRate = maxBandwidth > 0
+                ? Math.Max(maxBandwidth - (format.AudioBitRate ?? 0), 0)
+                : format.VideoBitRate;
+
+            return result with
+            {
+                Format = format with
+                {
+                    VideoBitRate = videoBitRate > 0 ? videoBitRate : format.VideoBitRate,
+                    Width = bestWidth ?? format.Width,
+                    Height = bestHeight ?? format.Height
+                }
+            };
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            _logger.LogDebug(ex, "Could not read the master playlist for bitrate/resolution; using stream-data estimates.");
+            return result;
+        }
     }
 
     private static DateTimeOffset? GetDateTimeOffset(JsonElement element, string propertyName)

@@ -200,6 +200,8 @@ public sealed class IvysilaniChannel : IChannel, IRequiresMediaInfoCallback
             SupportsDirectStream = true,
             SupportsTranscoding = true,
             IsInfiniteStream = false,
+            Bitrate = resolved.Format?.TotalBitRate,
+            DefaultAudioStreamIndex = 1,
             RequiresOpening = false,
             RequiresClosing = false,
             RequiredHttpHeaders = new Dictionary<string, string>
@@ -214,11 +216,56 @@ public sealed class IvysilaniChannel : IChannel, IRequiresMediaInfoCallback
             mediaSource.RunTimeTicks = (long)(resolved.DurationSeconds.Value * TimeSpan.TicksPerSecond);
         }
 
-        var streams = new List<MediaStream>
+        var format = resolved.Format;
+        if (format is null)
         {
-            new() { Type = MediaStreamType.Video, Index = 0, Codec = "h264", IsDefault = true },
-            new() { Type = MediaStreamType.Audio, Index = 1, Codec = "aac", Language = "cze", IsDefault = true }
+            // Stream-data bez availableQualities (vzácné, ale možné): rozměry dopočítat nelze.
+            // NESMÍ ale zůstat prázdné — Apple VideoToolbox chain na prázdné Width/Height padá
+            // (NullReference/"Nullable object must have a value", viz EncodingHelper.
+            // GetAppleVidFiltersPreferred -> GetHwScaleFilter -> GetFixedOutputSize vrací null),
+            // takže radši konzervativní 1080p metadata než 500 na každém segmentu.
+            _logger.LogWarning(
+                "Stream for '{ContentId}' carries no quality ladder; using conservative 1920x1080@25 h264 metadata.",
+                id);
+        }
+
+        // Metadata streamu MUSÍ být vyplněná (v1.3.2): Jellyfin podle Width/Height/BitRate/Level
+        // rozhoduje o DirectPlay a hlavně je dereferencuje v HW filtračních řetězech. Prázdné
+        // Width/Height = pád při HW transkódu na Applu (issue #1), prázdný BitRate = zbytečný
+        // transkód i tam, kde klient umí přehrát přímo.
+        var videoStream = new MediaStream
+        {
+            Type = MediaStreamType.Video,
+            Index = 0,
+            Codec = format?.VideoCodec ?? "h264",
+            IsDefault = true,
+            IsInterlaced = false,
+            Width = format?.Width ?? 1920,
+            Height = format?.Height ?? 1080,
+            BitRate = format?.VideoBitRate,
+            AverageFrameRate = format?.FrameRate,
+            RealFrameRate = format?.FrameRate,
+            Profile = format?.VideoProfile,
+            Level = format?.VideoLevel,
+            BitDepth = format?.VideoBitDepth ?? 8,
+            PixelFormat = (format?.VideoBitDepth ?? 8) > 8 ? "yuv420p10le" : "yuv420p"
         };
+
+        var audioStream = new MediaStream
+        {
+            Type = MediaStreamType.Audio,
+            Index = 1,
+            Codec = format?.AudioCodec ?? "aac",
+            Profile = "LC",
+            Channels = format?.AudioChannels ?? 2,
+            ChannelLayout = (format?.AudioChannels ?? 2) == 2 ? "stereo" : null,
+            SampleRate = format?.AudioSampleRate ?? 48000,
+            BitRate = format?.AudioBitRate,
+            Language = "cze",
+            IsDefault = true
+        };
+
+        var streams = new List<MediaStream> { videoStream, audioStream };
 
         // Titulky NEPODÁVÁME, přestože je ČT nabízí — důvod (ověřeno na reálném serveru):
         // jakmile je ve zdroji titulková stopa, StreamBuilder zvolí SubtitleMethod=Encode

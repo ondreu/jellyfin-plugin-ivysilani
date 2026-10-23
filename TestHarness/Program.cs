@@ -144,6 +144,8 @@ else
             }
         }
 
+        CheckStreamFormat(resolved);
+
         Console.WriteLine();
     }
 }
@@ -397,6 +399,7 @@ else
         else
         {
             Console.WriteLine($"  Resolve OK: isPlayable={movieResolved.Playability?.IsPlayable}, duration={movieResolved.DurationSeconds}s");
+            CheckStreamFormat(movieResolved);
             Console.WriteLine($"  HLS master URL (prvních 120 znaků): {Truncate(movieResolved.HlsUrl, 120)}");
             if (movieResolved.Playability is { IsPlayable: false })
             {
@@ -418,6 +421,52 @@ Console.WriteLine("=== Shrnutí ===");
 Console.WriteLine(failures == 0 ? "VŠECHNY TESTY PROŠLY (0 chyb)." : $"NALEZENO {failures} CHYB.");
 
 return failures == 0 ? 0 : 1;
+
+// v1.3.2 (issue #1): Jellyfin dereferencuje Width/Height v HW filtračních řetězech; prázdné
+// hodnoty = HTTP 500 při HW transkódu (Apple VideoToolbox), prázdný BitRate = zbytečný transkód.
+void CheckStreamFormat(CtStreamResolveResult resolved)
+{
+    var fmt = resolved.Format;
+    Console.WriteLine("    --- metadata streamu pro Jellyfin (v1.3.2) ---");
+    if (fmt is null)
+    {
+        Console.WriteLine("    CHYBA: resolved.Format je null - MediaStream by neměl Width/Height/BitRate (HW transkód by spadl).");
+        failures++;
+        return;
+    }
+
+    Console.WriteLine(
+        $"    video: {fmt.VideoCodec} {fmt.Width}x{fmt.Height} @ {fmt.FrameRate?.ToString(CultureInfo.InvariantCulture) ?? "?"} fps"
+        + $", profile={fmt.VideoProfile} level={fmt.VideoLevel?.ToString(CultureInfo.InvariantCulture) ?? "?"}"
+        + $", bitDepth={fmt.VideoBitDepth}, videoBitRate={fmt.VideoBitRate}");
+    Console.WriteLine(
+        $"    audio: {fmt.AudioCodec} {fmt.AudioChannels}ch @ {fmt.AudioSampleRate} Hz, bitRate={fmt.AudioBitRate}"
+        + $", total={fmt.TotalBitRate}");
+
+    if (!fmt.Width.HasValue || !fmt.Height.HasValue || fmt.Width <= 0 || fmt.Height <= 0)
+    {
+        Console.WriteLine("    CHYBA: Width/Height chybí - Apple VideoToolbox chain na tom padá (issue #1).");
+        failures++;
+    }
+
+    if (!fmt.VideoBitRate.HasValue || fmt.VideoBitRate <= 0)
+    {
+        Console.WriteLine("    CHYBA: VideoBitRate chybí - DirectPlay podmínka na bitrate je required => zbytečný transkód.");
+        failures++;
+    }
+
+    if (!fmt.FrameRate.HasValue || fmt.FrameRate <= 0)
+    {
+        Console.WriteLine("    CHYBA: FrameRate chybí.");
+        failures++;
+    }
+
+    if (!fmt.Width.HasValue || !fmt.Height.HasValue || fmt.Width * 9 != fmt.Height * 16)
+    {
+        Console.WriteLine("    CHYBA: rozlišení není 16:9 - mapování quality labelu je rozbité.");
+        failures++;
+    }
+}
 
 static string Truncate(string? value, int maxLength)
 {
