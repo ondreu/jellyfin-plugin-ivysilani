@@ -92,11 +92,23 @@ public sealed class CtApiClient : IDisposable
         ("VI", 6), ("V", 5), ("IV", 4), ("III", 3), ("II", 2), ("I", 1)
     };
 
-    // Top category nav links look like:
-    // <a ... data-focus-id="nav-Seriály" href="/ivysilani/kategorie/3976-serialy/">Seriály</a>
-    private static readonly Regex CategoryNavRegex = new(
-        "data-focus-id=\"nav-([^\"]+)\" href=\"/ivysilani/kategorie/(\\d+)-([a-z0-9-]+)/\"",
+    // Top category nav links. ČT markup changed (2026-11): data-focus-id="nav-…" is gone, the link is now
+    // <a class="…" data-testid="product-nav-item" id="nav-item-0" href="/ivysilani/kategorie/3976-serialy/">
+    //   <span data-testid="product-nav-item-title" class="…">Seriály</span></a>
+    // Match whole anchors and pull href/title separately so attribute order or class churn cannot break it.
+    private static readonly Regex CategoryNavAnchorRegex = new(
+        "<a\\b([^>]*)>(.*?)</a>",
+        RegexOptions.Compiled | RegexOptions.Singleline);
+
+    private static readonly Regex HrefAttrRegex = new(
+        "\\bhref=\"([^\"]+)\"",
         RegexOptions.Compiled);
+
+    private static readonly Regex CategoryHrefRegex = new(
+        "^/ivysilani/kategorie/(\\d+)-([a-z0-9-]+)/?$",
+        RegexOptions.Compiled);
+
+    private static readonly Regex TagStripRegex = new("<[^>]+>", RegexOptions.Compiled);
 
     /// <summary>
     /// Default number of items to request per page in our own internal catalog/episode
@@ -508,11 +520,34 @@ public sealed class CtApiClient : IDisposable
         {
             var html = await FetchStringAsync(CatalogHomeUrl, cancellationToken).ConfigureAwait(false);
             var seen = new Dictionary<string, CtCategory>(StringComparer.Ordinal);
-            foreach (Match match in CategoryNavRegex.Matches(html))
+            foreach (Match anchor in CategoryNavAnchorRegex.Matches(html))
             {
-                var title = match.Groups[1].Value;
-                var categoryId = match.Groups[2].Value;
-                var slug = match.Groups[2].Value + "-" + match.Groups[3].Value;
+                var attributes = anchor.Groups[1].Value;
+                if (!attributes.Contains("product-nav-item", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var hrefMatch = HrefAttrRegex.Match(attributes);
+                if (!hrefMatch.Success)
+                {
+                    continue;
+                }
+
+                var categoryMatch = CategoryHrefRegex.Match(WebUtility.HtmlDecode(hrefMatch.Groups[1].Value));
+                if (!categoryMatch.Success)
+                {
+                    continue;
+                }
+
+                var title = WebUtility.HtmlDecode(TagStripRegex.Replace(anchor.Groups[2].Value, " ")).Trim();
+                if (title.Length == 0)
+                {
+                    title = categoryMatch.Groups[2].Value;
+                }
+
+                var categoryId = categoryMatch.Groups[1].Value;
+                var slug = categoryId + "-" + categoryMatch.Groups[2].Value;
                 seen[categoryId] = new CtCategory(categoryId, slug, title);
             }
 
